@@ -147,8 +147,9 @@ load the registration node or Open3D.
 
 ## Setup
 
-After updating an existing 1811 checkout, initialize the pinned calibration
-submodule from the repository root.
+`./g` and `./reload` initialize the pinned calibration submodule when it is
+missing. For a manual `colcon` build after updating an existing 1811 checkout,
+initialize it from the repository root on the host.
 
 ```bash
 git submodule update --init -- ros2_ws/src/targetless-extrinsic-calibration

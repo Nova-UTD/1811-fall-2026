@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 ROOT = REPO = Path(__file__).resolve().parents[1]
 START_SCRIPT = ROOT / 'scripts/vehicle.sh'
+CALIBRATION_SUBMODULE = Path('ros2_ws/src/targetless-extrinsic-calibration')
 UPDATER = ROOT / 'ros2_ws/src/obc_bringup/scripts/sync_jetson_repo.sh'
 SSH_WRAPPER = UPDATER.with_name('jetson_cameras_ssh.sh')
 spec = importlib.util.spec_from_file_location('floor_overlay', ROOT / 'scripts/prepare_zed_floor_overlay.py')
@@ -262,6 +263,8 @@ class GUpdateRestartTest(unittest.TestCase):
         (self.seed / 'scripts').mkdir()
         for path in ('g', 'scripts/vehicle.sh', 'Dockerfile', 'docker-compose.yml', '.gitignore'):
             shutil.copy2(REPO / path, self.seed / path)
+        (self.seed / CALIBRATION_SUBMODULE).mkdir(parents=True)
+        (self.seed / CALIBRATION_SUBMODULE / 'package.xml').write_text('<package/>')
         (self.seed / 'version.txt').write_text('original\n')
         self.git('-C', str(self.seed), 'add', '.')
         self.git('-C', str(self.seed), 'commit', '-m', 'initial')
@@ -394,6 +397,9 @@ class GStartupTest(unittest.TestCase):
         (self.root / "bin").mkdir()
         for name in ("g", "scripts/vehicle.sh", "Dockerfile", "docker-compose.yml"):
             shutil.copy2(REPO / name, self.root / name)
+        self.calibration_manifest = self.root / CALIBRATION_SUBMODULE / 'package.xml'
+        self.calibration_manifest.parent.mkdir(parents=True)
+        self.calibration_manifest.write_text('<package/>')
 
         self.events = self.root / "events.jsonl"
         self.env = os.environ.copy()
@@ -408,7 +414,8 @@ class GStartupTest(unittest.TestCase):
         self.stub("chmod", "#!/bin/sh\nexit 0\n")
         self.stub("flock", "#!/bin/sh\nshift\nexec \"$@\"\n")
         self.stub("git", '''#!/usr/bin/env python3
-import os, sys
+import json, os, sys
+from pathlib import Path
 args = sys.argv[1:]
 if args == ['symbolic-ref', '--quiet', '--short', 'HEAD']:
     print('other/test' if os.environ.get('NOVA_TEST_BRANCH_AFTER_FILE') and
@@ -419,6 +426,12 @@ elif args == ['rev-parse', '--show-toplevel']:
     print(os.environ['NOVA_TEST_ROOT'])
 elif args[:2] == ['status', '--porcelain']:
     print(os.environ.get('NOVA_TEST_GIT_CHANGES', ''), end='')
+elif args[:6] == ['-C', os.environ['NOVA_TEST_ROOT'], 'submodule', 'update', '--init', '--']:
+    with open(os.environ['NOVA_TEST_EVENTS'], 'a') as f:
+        f.write(json.dumps(['submodule', args[-1]]) + '\\n')
+    if os.environ.get('NOVA_TEST_CALIBRATION_FETCH_FAIL'):
+        sys.exit(1)
+    (Path(args[1]) / args[-1] / 'package.xml').write_text('<package/>')
 else:
     sys.exit(2)
 ''')
@@ -570,6 +583,23 @@ os.execv('/bin/bash', ['bash', '-c', script, *command])
         self.assertIn("jetson_update:=true", launch)
         self.assertIn("jetson_branch:=feature/test", launch)
         self.assertIn("jetson_revision:=" + "a" * 40, launch)
+        self.assertFalse(any(event[0] == 'submodule' for event in events))
+
+    def test_missing_calibration_is_initialized_before_the_container_starts(self):
+        self.calibration_manifest.unlink()
+        result, events = self.run_g()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.calibration_manifest.is_file())
+        self.assertLess(events.index(['submodule', str(CALIBRATION_SUBMODULE)]),
+                        events.index(['docker', 'compose', 'up', '-d']))
+
+    def test_calibration_checkout_failure_stops_before_the_workspace_build(self):
+        self.calibration_manifest.unlink()
+        result, events = self.run_g(NOVA_TEST_CALIBRATION_FETCH_FAIL='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f'git submodule update --init -- {CALIBRATION_SUBMODULE}', result.stderr)
+        self.assertNotIn(['docker', 'compose', 'up', '-d'], events)
+        self.assertFalse(any(event[0] == 'colcon' for event in events))
 
     def test_reload_uses_a_clean_shell_and_requests_a_lidar_cloud_check(self):
         result, events = self.run_g(NOVA_1811_RELOAD_BUILD='1', NOVA_TEST_CAPTURE_RELOAD='1')
@@ -994,6 +1024,8 @@ os.execv('/bin/bash', ['bash', '-c', script, *command])
     def test_metadata_is_checked_after_acquiring_build_lock(self):
         self.stub('flock', '''#!/usr/bin/env python3
 import os, pathlib, sys
+if sys.argv[1:] == ['9']:
+    sys.exit(0)
 reply = pathlib.Path(os.environ['NOVA_TEST_ROOT']) / 'build/lidar_perception/.cmake/api/v1/reply'
 reply.mkdir(parents=True, exist_ok=True)
 (reply / 'index-001.json').write_text('')
@@ -1029,7 +1061,7 @@ class JetsonPrepareTest(unittest.TestCase):
         (self.root / 'scripts').mkdir()
         (self.root / 'bin').mkdir()
         (self.root / 'ros2_ws').mkdir()
-        self.calibration_checkout = self.root / 'ros2_ws/src/targetless-extrinsic-calibration'
+        self.calibration_checkout = self.root / CALIBRATION_SUBMODULE
         self.calibration_checkout.mkdir(parents=True)
         (self.calibration_checkout / 'package.xml').write_text('calibration')
         self.calibration_install = self.root / 'ros2_ws/install/lidar_camera_calibration/lib/python'
