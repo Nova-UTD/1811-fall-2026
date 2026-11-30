@@ -5,6 +5,26 @@
 # Network: setup-link-jetson, setup-link-karbon, check-link, survey-link.
 # Host setup: setup-machine, fetch-radar.
 
+readonly CALIBRATION_SUBMODULE=ros2_ws/src/targetless-extrinsic-calibration
+
+ensure_calibration_submodule() (
+  local repo=$1 label=$2
+  local manifest="$repo/$CALIBRATION_SUBMODULE/package.xml"
+
+  # Hold the checkout directory lock until the submodule is ready for discovery.
+  flock 9 || return 1
+  [[ -f "$manifest" ]] && return 0
+  printf '[%s] Initializing pinned calibration submodule...\n' "$label"
+  if timeout 60s env GIT_TERMINAL_PROMPT=0 \
+       git -C "$repo" submodule update --init -- "$CALIBRATION_SUBMODULE" 9<&- &&
+     [[ -f "$manifest" ]]; then
+    return 0
+  fi
+  printf '[%s] Calibration submodule is unavailable. Run this from the 1811 checkout on this host.\n  git submodule update --init -- %s\n' \
+    "$label" "$CALIBRATION_SUBMODULE" >&2
+  return 1
+) 9<"$1"
+
 command_flash_arduino() {
   set -euo pipefail
   local port=${1:-port:=auto}
@@ -373,6 +393,9 @@ command_dev() {
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Initialize as the host user before Docker builds against the bind mount.
+ensure_calibration_submodule "$PWD" g
+
 # docker-compose.yml mounts ~/.ssh (read-only); make sure it exists, owned by
 # you, rather than letting Docker create it as root.
 mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
@@ -570,16 +593,9 @@ PIDS=()
 LOGS=()
 
 # Existing Jetson checkouts receive the gitlink when they sync the parent repo.
-# Populate only this dependency when it is missing, using the recorded commit.
-CALIBRATION_SUBMODULE=ros2_ws/src/targetless-extrinsic-calibration
-if { $PREPARE || $REGISTRATION; } && [[ ! -f "$REPO/$CALIBRATION_SUBMODULE/package.xml" ]]; then
-    say "Initializing pinned calibration submodule..."
-    if ! timeout 60s env GIT_TERMINAL_PROMPT=0 git -C "$REPO" submodule update --init -- "$CALIBRATION_SUBMODULE" ||
-       [[ ! -f "$REPO/$CALIBRATION_SUBMODULE/package.xml" ]]; then
-        say "[ERROR] Calibration submodule is unavailable. Run git submodule update --init -- $CALIBRATION_SUBMODULE from the 1811 checkout."
-        if $PREPARE; then exit 1; fi
-        REGISTRATION=false
-    fi
+if { $PREPARE || $REGISTRATION; } && ! ensure_calibration_submodule "$REPO" jetson; then
+    if $PREPARE; then exit 1; fi
+    REGISTRATION=false
 fi
 
 if $PREPARE; then
