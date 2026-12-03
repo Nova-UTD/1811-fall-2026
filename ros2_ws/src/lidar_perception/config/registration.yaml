@@ -57,7 +57,7 @@ lidar_camera_registration:
 
     # Calibrate promptly when data arrives, then re-align at this interval.
     # Example: with a 5 s interval, an attempt starting at 15 s is followed no earlier than 20 s.
-    calibration_interval_s: 5.0       # Seconds between registration attempts.
+    calibration_interval_s: 2.0       # Seconds between registration attempts.
     # Example: ignore a cloud received more than 2 s ago, even if its timestamp is valid.
     max_cloud_age_s: 2.0               # Maximum age since this node received a cloud.
     # Print point counts, bounds, FPFH summaries, and match scores for each attempt.
