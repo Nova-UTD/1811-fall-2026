@@ -696,6 +696,54 @@ class PageTransitionTest(unittest.TestCase):
         self.assertTrue(window.review_frame.isHidden())
         self.assertFalse(window._review_opacity.isEnabled())
 
+    def test_clear_calibration_requires_confirmation_and_refreshes_camera_layers(self):
+        window = self.window
+        window.show_page('calibration')
+        self.assertFalse(window.clear_button.isEnabled())
+        node = Mock()
+        client = node.create_client.return_value
+        client.service_is_ready.return_value = True
+        future = client.call_async.return_value
+        future.done.return_value = False
+        status = {'active': True, 'lidar_online': True, 'cameras': {}}
+
+        def click_confirm(dialog):
+            for button in dialog.buttons():
+                if dialog.buttonRole(button) == QtWidgets.QMessageBox.DestructiveRole:
+                    button.click()
+                    break
+
+        with patch.object(window, 'preview', False), patch.object(window, 'node', node):
+            window._receive_status(window.status_generation, json.dumps(status))
+            self.assertTrue(window.clear_button.isEnabled())
+            with patch.object(QtWidgets.QMessageBox, 'exec_', lambda dialog: dialog.defaultButton().click()):
+                window.clear_button.click()
+            node.create_client.assert_not_called()
+
+            with patch.object(QtWidgets.QMessageBox, 'exec_', click_confirm):
+                window.clear_button.click()
+            node.create_client.assert_called_once_with(Trigger, '/lidar_perception/hub/clear')
+            client.call_async.assert_called_once()
+            self.assertFalse(window.clear_button.isEnabled())
+            self.assertFalse(window.stop.isEnabled())
+
+            future.result.return_value = Trigger.Response(success=True, message='Clearing calibration…')
+            future.done.return_value = True
+            QtTest.QTest.qWait(200)
+            self.assertEqual(window.message.text(), 'Clearing calibration…')
+
+            window.layer_buttons['Left ZED'].setChecked(False)
+            self.native.set_display_enabled.reset_mock()
+            window.reviewing = 'front'
+            status.update(active=False, clear_session=2, clear_result=(1, 'Calibration cleared and saved.'))
+            window._receive_status(window.status_generation, json.dumps(status))
+            self.assertEqual(window.reviewing, '')
+            self.assertEqual(window.message.text(), 'Calibration cleared and saved.')
+            self.assertTrue(window.begin.isEnabled())
+            changes = [call.args for call in self.native.set_display_enabled.call_args_list]
+            self.assertEqual(changes, [(name, enabled) for name in ('Front ZED', 'Rear ZED', 'Right ZED')
+                                       for enabled in (False, True)])
+
 
 class CalibrationSweepTest(unittest.TestCase):
     def test_activity_marker_starts_and_stops(self):

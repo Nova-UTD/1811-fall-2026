@@ -194,6 +194,8 @@ class HubWindow(QtWidgets.QMainWindow):
         self.preview_scene = viewport if preview else None
         self.current_page, self.idling = 'surround', False
         self.internet_connected = self.calibration_active = self.stop_pending = False
+        self.clear_pending, self.clear_session = False, 0
+        self.last_clear_result = 0
         self.stop_request_id = self.service_generation = self.pending_services = 0
         self.status_generation, self.status_subscription, self.last_status = 0, None, 0.0
         self._joy_generation, self._joy_subscription = 0, None
@@ -410,11 +412,7 @@ class HubWindow(QtWidgets.QMainWindow):
             button.set_rate(None)
         self.vehicle_status.set_sensors({}, False)
         self.calibration_details.set_status({}, False)
-        self.begin.setEnabled(False)
-        self.stop.setEnabled(False)
-        for button in self.camera_buttons.values():
-            button.setEnabled(False)
-        self.accept.setEnabled(False)
+        self._disable_calibration_controls()
 
     def enter_idle(self):
         if self.idling:
@@ -812,6 +810,12 @@ class HubWindow(QtWidgets.QMainWindow):
         note = _label('Stopping keeps accepted poses.', 'statusHint')
         note.setWordWrap(True)
         layout.addWidget(note)
+        self.clear_button = QtWidgets.QPushButton('Clear all calibration')
+        self.clear_button.setObjectName('secondaryButton')
+        self.clear_button.setMinimumHeight(52)
+        self.clear_button.setEnabled(False)
+        self.clear_button.clicked.connect(self._clear_calibration)
+        layout.addWidget(self.clear_button)
         layout.addSpacing(8)
         layout.addWidget(_label('Cameras', 'sectionTitle'))
         grid = QtWidgets.QGridLayout()
@@ -876,15 +880,41 @@ class HubWindow(QtWidgets.QMainWindow):
         layout.addStretch()
         return panel
 
+    def _disable_calibration_controls(self):
+        for button in (self.begin, self.stop, self.clear_button, self.accept, *self.camera_buttons.values()):
+            button.setEnabled(False)
+
+    def _clear_calibration(self):
+        dialog = QtWidgets.QMessageBox(
+            QtWidgets.QMessageBox.Warning, 'Clear all calibration?',
+            'This erases every saved camera pose, removes the camera point clouds from the display, '
+            'and stops calibration.', parent=self,
+        )
+        cancel = dialog.addButton(QtWidgets.QMessageBox.Cancel)
+        confirm = dialog.addButton('Clear calibration', QtWidgets.QMessageBox.DestructiveRole)
+        cancel.setMinimumHeight(44)
+        confirm.setMinimumHeight(44)
+        dialog.setDefaultButton(cancel)
+        dialog.setEscapeButton(cancel)
+        dialog.exec_()
+        confirmed = dialog.clickedButton() == confirm
+        dialog.deleteLater()
+        if not confirmed or not self.clear_button.isEnabled():
+            return
+
+        self.clear_pending = True
+        self._disable_calibration_controls()
+
+        def finished(_ok, _text):
+            self.clear_pending = False
+
+        self.call('clear', '', finished)
+
     def _stop_calibration(self):
         self.stop_request_id += 1
         request_id = self.stop_request_id
         self.stop_pending = True
-        self.begin.setEnabled(False)
-        self.stop.setEnabled(False)
-        self.accept.setEnabled(False)
-        for button in self.camera_buttons.values():
-            button.setEnabled(False)
+        self._disable_calibration_controls()
 
         def finished(ok, text):
             if request_id != self.stop_request_id:
@@ -908,7 +938,7 @@ class HubWindow(QtWidgets.QMainWindow):
 
     def _camera_clicked(self, name):
         self.calibration_details.select_camera(name)
-        if not self.calibration_active or self.stop_pending:
+        if not self.calibration_active or self.stop_pending or self.clear_pending:
             return
         state = self.camera_status.get(name, {}).get('state', '')
         if state == 'accepted':
@@ -930,7 +960,7 @@ class HubWindow(QtWidgets.QMainWindow):
             return
 
         def finished(ok, _text):
-            if ok and not self.stop_pending and self.calibration_active:
+            if ok and not self.stop_pending and not self.clear_pending and self.calibration_active:
                 if self.current_page != 'calibration':
                     self.call('release', name)
                     return
@@ -999,7 +1029,7 @@ class HubWindow(QtWidgets.QMainWindow):
         self._hide_review()
 
     def call(self, action, camera, done=None):
-        if self.idling:
+        if self.idling or (self.clear_pending and action != 'clear'):
             return
         if self.preview:
             text = 'Calibration is unavailable in preview.'
@@ -1009,7 +1039,7 @@ class HubWindow(QtWidgets.QMainWindow):
             return
         if not self.node:
             return
-        session_action = action in ('start', 'stop')
+        session_action = action in ('start', 'stop', 'clear')
         if not session_action and camera not in {item[0] for item in CAMERAS}:
             self.message.setText('Select a camera first.')
             if done:
@@ -1026,6 +1056,7 @@ class HubWindow(QtWidgets.QMainWindow):
         timer.setInterval(100)
         self.service_timers.add(timer)
         started = time.monotonic()
+        clear_result = self.last_clear_result
         state = {'complete': False, 'future': None}
 
         def finish(ok, text):
@@ -1036,7 +1067,8 @@ class HubWindow(QtWidgets.QMainWindow):
             timer.stop()
             self.service_timers.discard(timer)
             timer.deleteLater()
-            if action != 'stop':
+            show_reply = action != 'clear' or (not ok and self.last_clear_result == clear_result)
+            if action != 'stop' and show_reply:
                 self.message.setText(text)
             if done:
                 done(ok, text)
@@ -1061,7 +1093,7 @@ class HubWindow(QtWidgets.QMainWindow):
                 elif elapsed >= 5:
                     finish(False, 'Calibration request timed out.')
             elif client.service_is_ready():
-                self.message.setText('Sending…')
+                self.message.setText('Clearing calibration…' if action == 'clear' else 'Sending…')
                 try:
                     state['future'] = client.call_async(Trigger.Request())
                 except Exception as error:
@@ -1093,6 +1125,17 @@ class HubWindow(QtWidgets.QMainWindow):
         active = status.get('active') is True
         self.calibration_active = active
         self._update_sweep()
+        clear_session = status.get('clear_session', 0)
+        if clear_session != self.clear_session:
+            self.clear_session = clear_session
+            self.reviewing = ''
+            self._hide_review()
+            # Reopening enabled displays drops buffered clouds even if a
+            # best-effort empty cloud was lost on the link from the Jetson.
+            for _, _, _, display in CAMERAS:
+                if self.layer_buttons[display].isChecked():
+                    self._set_layer(display, False)
+                    self._set_layer(display, True)
         if not active and self.stop_pending:
             self.stop_request_id += 1
             self.stop_pending = False
@@ -1104,8 +1147,10 @@ class HubWindow(QtWidgets.QMainWindow):
         self.scene_status.set_message('Waiting for LiDAR' if not self.preview and status.get('lidar_online') is not True
                                       else '')
         self.vehicle_status.set_sensors(status, True)
-        self.begin.setEnabled(not active and not self.stop_pending)
-        self.stop.setEnabled(active and not self.stop_pending)
+        controls_busy = self.stop_pending or self.clear_pending or status.get('clearing') is True
+        self.begin.setEnabled(not active and not controls_busy)
+        self.stop.setEnabled(active and not controls_busy)
+        self.clear_button.setEnabled(self.node is not None and not self.preview and not controls_busy)
         self.begin.setText('Running…' if active else 'Start')
         self.camera_status = {key: value for key, value in cameras.items() if isinstance(value, dict)}
         self.calibration_details.set_status(self.camera_status)
@@ -1133,17 +1178,23 @@ class HubWindow(QtWidgets.QMainWindow):
             detail = details.get('detail', '')
             detail = detail if isinstance(detail, str) else ''
             button.setToolTip(detail)
-            button.setEnabled(active and not self.stop_pending and
+            button.setEnabled(active and not controls_busy and
                               (state in ('accepted', 'reviewing') or state == 'ready' and online))
             if state in ('searching', 'applying') and detail:
                 diagnostics.append(f'{title} · {detail}')
             if 'update failed' in detail.lower() or detail.startswith('Could not apply') or 'could not save' in detail.lower():
                 self.message.setText(f'{title}: {detail}')
         self.details.set_message('\n'.join(diagnostics))
+        clear_result = status.get('clear_result')
+        if isinstance(clear_result, list) and len(clear_result) == 2:
+            result_id, message = clear_result
+            if result_id != self.last_clear_result and isinstance(message, str) and message:
+                self.message.setText(message)
+            self.last_clear_result = result_id
         if self.reviewing:
             current = self.camera_status.get(self.reviewing, {})
             visible = current.get('review_visible') is True and current.get('sensor_online') is True
-            self.accept.setEnabled(not self.stop_pending and visible and current.get('state') == 'reviewing')
+            self.accept.setEnabled(not controls_busy and visible and current.get('state') == 'reviewing')
             self.review_message.setText('Review this pose in 3D. Other cameras keep calibrating.' if visible else
                                         'Waiting for a live preview.')
         else:

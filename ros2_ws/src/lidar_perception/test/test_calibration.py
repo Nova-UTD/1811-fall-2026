@@ -1,5 +1,6 @@
 # Check 1811 wiring and saved calibration. Shared solver tests run in the submodule.
 
+import json
 import os
 from pathlib import Path
 import signal
@@ -12,13 +13,17 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_prefix, PackageNotFoundError
-from lidar_camera_calibration.mounts import calibrated_camera_mounts, update_camera_joints
+from lidar_camera_calibration.mounts import calibrated_camera_mounts, save_extrinsics, update_camera_joints
 from lidar_camera_calibration.node import LidarCameraRegistration
 from lidar_camera_calibration.transforms import transform_matrix
 import numpy as np
 from rcl_interfaces.srv import GetParameters
 import rclpy
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from sensor_msgs.msg import PointCloud2
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
 from vehicle_calibration_fixture import PROFILE, SOURCE, vehicle_config, vehicle_description
 import yaml
 
@@ -102,7 +107,7 @@ except SystemExit as exc:
         self.assertEqual(launcher.returncode, 2, launcher.stdout + launcher.stderr)
         self.assertIn('requires the Jetson cable address', launcher.stderr)
 
-    def test_real_vehicle_publisher_restores_legacy_mount_and_hub_status(self):
+    def test_real_vehicle_publisher_restores_and_clears_legacy_calibration(self):
         try:
             publisher_prefix = Path(get_package_prefix('robot_state_publisher'))
         except PackageNotFoundError:
@@ -117,10 +122,12 @@ except SystemExit as exc:
         }):
             os.environ.pop('FASTRTPS_DEFAULT_PROFILES_FILE', None)
             output_urdf = Path(directory) / 'vehicle_1811_calibrated.urdf'
+            output_extrinsics = Path(directory) / 'vehicle_1811_extrinsics.yaml'
             mount = np.eye(4)
             mount[:3, 3] = [1.1, -0.3, 0.8]
             legacy_urdf = update_camera_joints(description, {'front': mount}, config)
             output_urdf.write_text(legacy_urdf)
+            save_extrinsics({'front': ('os_lidar', 'zed_front_camera_link', mount)}, output_extrinsics)
             publisher_config = Path(directory) / 'publisher.yaml'
             publisher_config.write_text(yaml.safe_dump({'robot_state_publisher': {
                 'ros__parameters': {'robot_description': description},
@@ -134,6 +141,7 @@ except SystemExit as exc:
                 rclpy.init(args=[
                     '--ros-args', '--params-file', str(PROFILE), '--', '--ros-args',
                     '-p', 'interactive_calibration:=true', '-p', f'output_urdf:={output_urdf}',
+                    '-p', f'extrinsics_file:={output_extrinsics}',
                 ])
                 node = VehicleLidarCameraRegistration()
                 executor = SingleThreadedExecutor()
@@ -156,6 +164,55 @@ except SystemExit as exc:
                 self.assertEqual(set(restored), {'front'})
                 np.testing.assert_allclose(restored['front'], mount)
                 self.assertEqual(output_urdf.read_text(), legacy_urdf)
+
+                published_description, calibration_status = [], {}
+                latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+                node.create_subscription(String, '/robot_description',
+                                         lambda msg: published_description.append(msg.data), latched)
+                node.create_subscription(String, '/lidar_perception/hub/status',
+                                         lambda msg: calibration_status.update(json.loads(msg.data)), latched)
+                previews = {}
+                for name in config.cameras:
+                    node.create_subscription(PointCloud2, f'/lidar_perception/hub/clouds/{name}',
+                                             lambda msg, camera=name: previews.update({camera: msg}),
+                                             qos_profile_sensor_data)
+                clear = node.create_client(Trigger, '/lidar_perception/hub/clear')
+                self.assertTrue(clear.wait_for_service(timeout_sec=3.0))
+                deadline = time.monotonic() + 3.0
+                while not all(pub.get_subscription_count() for pub in node.hub.preview_pubs.values()):
+                    self.assertLess(time.monotonic(), deadline, 'Preview subscribers did not connect')
+                    executor.spin_once(timeout_sec=0.1)
+                request = clear.call_async(Trigger.Request())
+                executor.spin_until_future_complete(request, timeout_sec=5.0)
+                self.assertTrue(request.done())
+                self.assertTrue(request.result().success, request.result().message)
+                deadline = time.monotonic() + 3.0
+                while not (calibration_status.get('clear_session') and not calibration_status['clearing']
+                           and published_description
+                           and published_description[-1] == node.robot_description
+                           and previews.keys() == config.cameras.keys()):
+                    self.assertLess(time.monotonic(), deadline, 'Cleared URDF or preview clouds not published')
+                    executor.spin_once(timeout_sec=0.1)
+                self.assertEqual(calibration_status['clear_result'][1], 'Calibration cleared and saved.')
+                self.assertFalse(calibration_status['active'])
+                self.assertFalse(node.hub.accepted)
+                robot = ET.fromstring(published_description[-1])
+                for name, camera in config.cameras.items():
+                    self.assertEqual(calibration_status['cameras'][name]['state'], 'idle')
+                    self.assertIsNone(calibration_status['cameras'][name]['transform'])
+                    joint = robot.find(f"joint[@name='{camera.mount_joint}']")
+                    self.assertEqual(joint.get('type'), 'floating')
+                    self.assertEqual(joint.find('origin').attrib, {'xyz': '0 0 0', 'rpy': '0 0 0'})
+                    self.assertEqual(previews[name].width, 0)
+                    self.assertEqual(previews[name].header.frame_id, 'base_link')
+                self.assertEqual(calibrated_camera_mounts(output_urdf.read_text(), config), {})
+                self.assertEqual(yaml.safe_load(output_extrinsics.read_text())['cameras'], {})
+
+                executor.remove_node(node)
+                node.destroy_node()
+                node = VehicleLidarCameraRegistration()
+                self.assertFalse(node.saved_camera_mounts)
+                self.assertFalse(node.hub.accepted)
             finally:
                 if executor is not None:
                     executor.shutdown()

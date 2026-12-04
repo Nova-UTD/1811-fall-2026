@@ -52,6 +52,7 @@ def make_node():
         robot_description=vehicle_description(config), description_client=Mock(),
         get_logger=Mock(),
         tf_buffer=Mock(), output_urdf=None, output_extrinsics=None,
+        registered_pub=Mock(),
         saved_camera_mounts={}, restored_cameras=set(), restore_retry_at=0.0,
         create_publisher=Mock(), create_service=Mock(), create_timer=Mock(),
     )
@@ -412,6 +413,72 @@ class HubCalibrationTest(unittest.TestCase):
             future.add_done_callback.call_args.args[0](future)
         self.assertIn('front', node.accepted)
         self.assertIn('Live calibration active; could not save: disk full', node.reasons['front'])
+
+    def test_clear_waits_for_vehicle_update_and_keeps_previous_state_on_rejection(self):
+        hub = make_node()
+        node = hub.node
+        control(hub, 'start')
+        hub.accepted.add('front')
+        hub.accept_queue['left'] = candidate('left', 0.1)
+        future = node.description_client.call_async.return_value
+        future.result.return_value.results = [SimpleNamespace(successful=False, reason='rejected')]
+        node.update_in_flight = True
+        response = hub.clear_calibration(None, Trigger.Response())
+        self.assertFalse(response.success)
+        node.description_client.call_async.assert_not_called()
+
+        node.update_in_flight = False
+        with patch.object(node, 'persist_live_calibration') as save:
+            response = hub.clear_calibration(None, Trigger.Response())
+            self.assertTrue(response.success, response.message)
+            self.assertFalse(control(hub, 'start').success)
+            future.add_done_callback.call_args.args[0](future)
+        self.assertIn('rejected', hub.clear_result[1])
+        save.assert_not_called()
+        self.assertEqual(hub.accepted, {'front'})
+        self.assertIn('left', hub.accept_queue)
+        self.assertTrue(hub.active)
+        self.assertFalse(node.update_in_flight)
+
+    def test_clear_discards_a_preview_that_was_already_being_built(self):
+        hub = make_node()
+        node = hub.node
+        control(hub, 'start')
+        hub.candidates['front'] = candidate('front', 0.1)
+        cloud = point_cloud2.create_cloud_xyz32(Header(frame_id='zed_front_frame'), [[1., 2., 3.]])
+        future = node.description_client.call_async.return_value
+        future.result.return_value.results = [SimpleNamespace(successful=True)]
+
+        def clear_during_sampling(message):
+            response = hub.clear_calibration(None, Trigger.Response())
+            self.assertTrue(response.success, response.message)
+            future.add_done_callback.call_args.args[0](future)
+            return message
+
+        with patch.object(node, 'persist_live_calibration', return_value=''), \
+                patch.object(hub_module, 'sampled_preview_cloud', side_effect=clear_during_sampling):
+            hub.publish_cloud('front', cloud)
+        for publisher in (*hub.preview_pubs.values(), node.registered_pub):
+            self.assertEqual(publisher.publish.call_count, 1)
+            self.assertEqual(publisher.publish.call_args.args[0].width, 0)
+        self.assertFalse(hub.active)
+        self.assertFalse(hub.candidates)
+        hub.tf.sendTransform.assert_not_called()
+
+    def test_clear_reports_save_failure_and_can_retry(self):
+        hub = make_node()
+        node = hub.node
+        hub.accepted.add('front')
+        future = node.description_client.call_async.return_value
+        future.result.return_value.results = [SimpleNamespace(successful=True)]
+        with patch.object(node, 'persist_live_calibration', side_effect=['disk full', '']):
+            self.assertTrue(hub.clear_calibration(None, Trigger.Response()).success)
+            future.add_done_callback.call_args.args[0](future)
+            self.assertFalse(hub.accepted)
+            self.assertIn('disk full', hub.clear_result[1])
+            self.assertTrue(hub.clear_calibration(None, Trigger.Response()).success)
+            future.add_done_callback.call_args.args[0](future)
+            self.assertEqual(hub.clear_result, (2, 'Calibration cleared and saved.'))
 
     def test_recompute_unfreezes_one_camera_and_keeps_its_last_accepted_transform(self):
         node = make_node()

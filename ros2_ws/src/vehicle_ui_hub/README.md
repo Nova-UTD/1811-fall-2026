@@ -144,11 +144,16 @@ discards unaccepted proposals and keeps accepted poses; an acceptance already
 queued for the vehicle publisher continues to completion. An Open3D operation
 already in progress must return before its result can be discarded. Use
 **Start** to resume searching for the remaining cameras.
-The accepted camera mount is sent to `robot_state_publisher` and saved by the
-registration node; preview transforms use separate frames and do not replace the
-vehicle's TF before approval. The saved URDF is a record of the result and is
-not automatically restored on the next launch, so calibration starts over when
-the stack restarts.
+Before approval, the Hub publishes previews in separate frames. The
+registration node sends accepted camera mounts to `robot_state_publisher`,
+saves them, and restores them on the next launch.
+
+In **Calibration**, select **Clear all calibration** and confirm with **Clear
+calibration**. This stops calibration, removes all four camera point clouds
+from the Hub view, and publishes and saves a URDF with floating camera mounts
+at zero origin. It also empties the saved camera extrinsics. Select **Start**
+to begin a fresh calibration. ROS can retain previously published static
+transforms in the running stack until it restarts.
 
 **Calibration details** lets you select a camera without recalibrating it. It
 shows the camera-cloud-to-LiDAR and camera-body-to-`base_link` homogeneous
@@ -292,7 +297,7 @@ Changing either setting resets the gesture; release the trigger before trying
 again. Wake the Hub first if it is in Idle, which pauses ROS callbacks.
 
 The hub uses `/lidar_perception/hub/status` for state, the
-`/lidar_perception/hub/{start,stop}` services for the calibration session, the
+`/lidar_perception/hub/{start,stop,clear}` services for the calibration session, the
 `/lidar_perception/hub/<camera>/{review,accept,recompute,release}` services for
 decisions, and `/lidar_perception/hub/clouds/<camera>` for the camera-cloud
 previews. The initial view configuration is in `config/hub.rviz`.

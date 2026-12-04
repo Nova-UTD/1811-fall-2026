@@ -8,12 +8,15 @@ import copy
 from functools import partial
 import json
 import math
+from threading import Lock
 import time
+import xml.etree.ElementTree as ET
 
 from geometry_msgs.msg import TransformStamped
 from lidar_camera_calibration.algorithms import (
     confirm_initial_pose, estimate_initial_pose, prepare_fpfh, register_camera,
 )
+from lidar_camera_calibration.clouds import pack_registered_cloud
 from lidar_camera_calibration.diagnostics import icp_quality_diagnostics, log_fpfh_diagnostics
 from lidar_camera_calibration.mounts import camera_mount_matrix, update_camera_joints
 import numpy as np
@@ -91,6 +94,19 @@ def finite_matrix(matrix):
         return None
 
 
+def uncalibrated_description(description, config):
+    # Reuse the mount validation and origin update, then restore the floating
+    # joints used by the vehicle before calibration.
+    identity = np.eye(4)
+    robot = ET.fromstring(update_camera_joints(description, dict.fromkeys(config.cameras, identity), config))
+    mount_joints = {camera.mount_joint for camera in config.cameras.values()}
+    for joint in robot.findall('joint'):
+        if joint.get('name') in mount_joints:
+            joint.set('type', 'floating')
+            joint.find('origin').set('rpy', '0 0 0')
+    return ET.tostring(robot, encoding='unicode')
+
+
 class InteractiveCalibration:
 
     def __init__(self, node):
@@ -98,6 +114,9 @@ class InteractiveCalibration:
         self.cameras = tuple(node.config.cameras)
         self.active = False
         self.session = 0
+        self.clearing = False
+        self.clear_session = 0
+        self.clear_result = (0, '')
         self.accepted = set()
         self.accepted_quality = {}
         self.candidates = {}
@@ -110,6 +129,7 @@ class InteractiveCalibration:
         self.generation = {name: 0 for name in self.cameras}
         self.reasons = {name: "Waiting to start" for name in self.cameras}
         self.revision = 0
+        self.overlay_lock = Lock()
         self.group = MutuallyExclusiveCallbackGroup()
         # latest keeps one queued preview cloud and uses best-effort delivery so the Hub can show recent camera data.
         # latched uses reliable, transient-local delivery to retain the latest Hub status while this publisher is running.
@@ -135,6 +155,9 @@ class InteractiveCalibration:
             Trigger, f"{HUB_PREFIX}/{action}",
             lambda request, response, a=action: self.control(a, None, response),
             callback_group=self.group) for action in ("start", "stop")]
+        self.services.append(node.create_service(
+            Trigger, f"{HUB_PREFIX}/clear", self.clear_calibration, callback_group=self.group,
+        ))
         for name in self.cameras:
             for action in ("review", "accept", "recompute", "release"):
                 self.services.append(node.create_service(
@@ -169,7 +192,9 @@ class InteractiveCalibration:
         # Review freezes the displayed proposal, while new estimates continue in
         # the background. Accept always commits that exact reviewed proposal.
         with self.node.state_lock:
-            if action == "start":
+            if self.clearing:
+                response.success, response.message = False, "Wait for calibration to finish clearing"
+            elif action == "start":
                 if not self.active:
                     self.session += 1
                     self.active = True
@@ -256,6 +281,100 @@ class InteractiveCalibration:
                 response.success, response.message = False, "Unknown calibration action"
         return response
 
+    def clear_calibration(self, _request, response):
+        # Acknowledge the queued request. The status topic carries the result
+        # once the vehicle publisher replies and the reset is saved.
+        node = self.node
+        with node.state_lock:
+            if node.update_in_flight:
+                response.message = 'A vehicle transform update is in progress. Try again when it finishes.'
+                return response
+            description = node.robot_description
+            if not description or not node.description_client.service_is_ready():
+                response.message = 'Vehicle robot description is unavailable. Try again when it is online.'
+                return response
+            node.update_in_flight = self.clearing = True
+        try:
+            description = uncalibrated_description(description, node.config)
+            request = SetParameters.Request()
+            request.parameters = [Parameter('robot_description', Parameter.Type.STRING,
+                                            description).to_parameter_msg()]
+            future = node.description_client.call_async(request)
+            with node.state_lock:
+                node.pending_update = future
+            future.add_done_callback(lambda reply: self.clear_done(reply, description))
+            response.success, response.message = True, 'Clearing calibration…'
+        except Exception as exc:
+            with node.state_lock:
+                node.pending_update = None
+                node.update_in_flight = self.clearing = False
+            response.message = f'Could not request calibration clear: {exc}'
+            node.get_logger().error(response.message)
+        return response
+
+    def clear_done(self, future, description):
+        node = self.node
+        with node.state_lock:
+            if node.pending_update is not future:
+                return
+        try:
+            result = future.result()
+            if len(result.results) != 1 or not result.results[0].successful:
+                reason = result.results[0].reason if result.results else 'no parameter result'
+                raise RuntimeError(reason)
+
+            self._reset_state(description)
+            save_error = node.persist_live_calibration(description)
+            self._clear_clouds()
+            if save_error:
+                message = f'Live calibration cleared. Saving failed. Try clearing again. {save_error}'
+            else:
+                message = 'Calibration cleared and saved.'
+                node.get_logger().info(message)
+        except Exception as exc:
+            message = f'Could not clear calibration: {exc}'
+            node.get_logger().error(message)
+        with node.state_lock:
+            self.clear_result = (self.clear_result[0] + 1, message)
+            node.pending_update = None
+            node.update_in_flight = self.clearing = False
+
+    def _reset_state(self, description):
+        node = self.node
+        with node.state_lock:
+            self.active = False
+            self.session += 1  # Invalidate work started before the reset.
+            self.clear_session = self.session
+            self.accepted.clear()
+            self.accepted_quality.clear()
+            self.candidates.clear()
+            self.reviews.clear()
+            self.review_published.clear()
+            self.review_published_at.clear()
+            self._last_preview.clear()
+            self.accept_queue.clear()
+            self.reasons = dict.fromkeys(self.cameras, 'Calibration cleared')
+            node.camera_mounts.clear()
+            node.camera_poses.clear()
+            node.camera_anchors.clear()
+            node.pending_candidates.clear()
+            node.camera_failures.clear()
+            node.retry_global.clear()
+            node.saved_camera_mounts.clear()
+            node.restored_cameras.clear()
+            node.robot_description = description
+            node.next_calibration = 0.0
+
+    def _clear_clouds(self):
+        config = self.node.config
+        frame = config.reference_frame or config.cameras[self.cameras[0]].parent_frame
+        empty = pack_registered_cloud([], Header(frame_id=frame), config)
+        for publisher in self.preview_pubs.values():
+            publisher.publish(empty)
+        # Publish after any overlay that was already being built from an old pose.
+        with self.overlay_lock:
+            self.node.registered_pub.publish(empty)
+
     def status(self):
         now = time.monotonic()
         with self.node.data_lock:
@@ -325,6 +444,8 @@ class InteractiveCalibration:
                     "transform": transform,
                 }
             payload = {"active": self.active, "cameras": cameras,
+                       "clearing": self.clearing, "clear_session": self.clear_session,
+                       "clear_result": self.clear_result,
                        "lidar_online": lidar is not None and now - lidar[1] <= self.node.config.max_cloud_age_s,
                        "lidar_hz": rate("lidar")}
         self.status_pub.publish(String(data=json.dumps(payload)))
@@ -423,6 +544,7 @@ class InteractiveCalibration:
             return
         now = time.monotonic()
         with self.node.state_lock:
+            session = self.session
             selected = (self.reviews.get(name) or self.accept_queue.get(name)
                         or self.candidates.get(name))
             if selected is None:
@@ -436,15 +558,14 @@ class InteractiveCalibration:
             previous = self._last_preview.get(name)
             if previous and previous[1] == signature and now - previous[0] < PREVIEW_INTERVAL_S:
                 return
-        if not valid:
-            # Clear the old preview until a pose for this cloud frame is available.
-            camera_config = self.node.config.cameras[name]
-            reference_frame = self.node.config.reference_frame or camera_config.parent_frame
-            publisher.publish(point_cloud2.create_cloud_xyz32(
-                Header(stamp=msg.header.stamp, frame_id=reference_frame), []))
-            with self.node.state_lock:
+            if not valid:
+                # Clear the old preview until a pose for this cloud frame is available.
+                camera_config = self.node.config.cameras[name]
+                reference_frame = self.node.config.reference_frame or camera_config.parent_frame
+                publisher.publish(point_cloud2.create_cloud_xyz32(
+                    Header(stamp=msg.header.stamp, frame_id=reference_frame), []))
                 self._last_preview[name] = (time.monotonic(), signature)
-            return
+                return
         # Keep full detail for the camera being reviewed, so the operator can
         # inspect alignment before accepting. Normal display uses fewer points.
         preview = copy.copy(msg) if reviewing else sampled_preview_cloud(msg)
@@ -456,10 +577,12 @@ class InteractiveCalibration:
         translation.x, translation.y, translation.z = (float(value) for value in pose[:3, 3])
         quaternion = transform.transform.rotation
         quaternion.x, quaternion.y, quaternion.z, quaternion.w = (float(value) for value in quaternion_from_matrix(pose))
-        self.tf.sendTransform(transform)
         preview.header = Header(stamp=msg.header.stamp, frame_id=transform.child_frame_id)
-        publisher.publish(preview)
         with self.node.state_lock:
+            if session != self.session:
+                return
+            self.tf.sendTransform(transform)
+            publisher.publish(preview)
             sent_at = time.monotonic()
             self._last_preview[name] = (sent_at, signature)
             if self.reviews.get(name) is selected and msg.width * msg.height:

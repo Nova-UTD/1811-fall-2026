@@ -172,10 +172,12 @@ class VehicleLidarCameraRegistration(LidarCameraRegistration):
         self.hub.note_reasons(rejection_reasons, stopped_camera_names, session)
         if lidar is not None:
             try:
-                self.publish_registered_inputs(
-                    lidar.header, lidar_display_cloud, display_cameras, rejection_reasons,
-                    accepted_poses,
-                )
+                with self.hub.overlay_lock:
+                    if self.hub.session_active(session):
+                        self.publish_registered_inputs(
+                            lidar.header, lidar_display_cloud, display_cameras, rejection_reasons,
+                            accepted_poses,
+                        )
             except Exception as exc:
                 self.get_logger().error(f'Could not publish registration overlay: {exc}')
 
